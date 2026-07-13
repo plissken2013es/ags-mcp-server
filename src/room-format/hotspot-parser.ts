@@ -5,6 +5,8 @@
 
 import { RoomFileVersion, RoomVersionDetector, ROOM_FILE_CONSTANTS } from './room-version.js';
 import { AGSBinaryReader, BinaryUtils } from './binary-reader.js';
+import { parseMainHotspotLayout } from './hotspot-codec.js';
+import { getHotspotInteractionMap } from './interaction-codec.js';
 
 export interface Hotspot {
   id: number;
@@ -103,49 +105,67 @@ export class RoomHotspotParser {
   }
 
   /**
-   * Internal parsing implementation
+   * Internal parsing implementation.
+   *
+   * Uses the canonical count-based Main-block layout (parseMainHotspotLayout):
+   * HotspotCount, then WalkTo[], Name[], ScriptName[] — with Name[i] paired to
+   * ScriptName[i]. Hotspot 0 is the background and is skipped; empty-named slots
+   * are omitted. This replaces the old heuristic two-phase reader that scanned
+   * for script names and mis-paired them after a write.
    */
   private parseHotspotsInternal(): HotspotParsingResult {
-    if (!this.version || !this.reader) {
+    if (!this.version) {
       throw new Error('Parser not properly initialized');
     }
-    
-    const params = RoomVersionDetector.getParsingParams(this.version);
-    
-    // Phase 1: Read display names
-    const displayNamesResult = this.readDisplayNames();
-    
-    // Phase 2: Read script names (if supported by version)
-    let scriptNamesResult: { names: string[], offset: number };
-    
-    if (params.supportsScriptNames) {
-      scriptNamesResult = this.readScriptNames(displayNamesResult.nextOffset);
-    } else {
-      // Generate default script names for older versions
-      scriptNamesResult = {
-        names: displayNamesResult.names.map((_, i) => `hHotspot${i}`),
-        offset: -1
-      };
+
+    const layout = parseMainHotspotLayout(this.buffer);
+
+    // Hotspots with an empty display name can still be in use (e.g. keypad
+    // digit hotspots bound to Interact handlers) — include any slot that has
+    // real event bindings, not just named ones.
+    let boundIds: Set<number>;
+    try {
+      boundIds = new Set(getHotspotInteractionMap(this.buffer).keys());
+    } catch {
+      boundIds = new Set();
     }
 
-    // Combine display names and script names into hotspots
-    const hotspots = this.combineNamesIntoHotspots(
-      displayNamesResult.names, 
-      scriptNamesResult.names
-    );
+    const hotspots: Hotspot[] = [];
+    for (let i = 0; i < layout.slots.length; i++) {
+      if (i === 0) continue; // hotspot 0 = background (no interactions)
+      const slot = layout.slots[i];
+      const hasName = slot.name && slot.name.trim().length > 0;
+      if (!hasName && !boundIds.has(i)) continue;
 
-    // Add interactions by analyzing script data
+      const hotspot: Hotspot = {
+        id: i,
+        name: hasName ? slot.name.trim() : '',
+        scriptName: slot.scriptName,
+        interactions: ['Look', 'Interact'], // enriched below
+        enabled: true
+      };
+      if (slot.walkToX !== 0 || slot.walkToY !== 0) {
+        hotspot.walkTo = { x: slot.walkToX, y: slot.walkToY };
+      }
+      hotspots.push(hotspot);
+    }
+
+    // Add interactions by analyzing compiled script data
     this.enrichWithInteractions(hotspots);
+
+    const nonEmptyScriptNames = layout.slots.filter(
+      s => s.scriptName && s.scriptName.length > 0
+    ).length;
 
     return {
       hotspots,
       success: true,
       metadata: {
         version: this.version!,
-        displayNamesFound: displayNamesResult.names.length,
-        scriptNamesFound: scriptNamesResult.names.length,
-        displayNamesOffset: RoomHotspotParser.HOTSPOT_DISPLAY_NAMES_OFFSET,
-        scriptNamesOffset: scriptNamesResult.offset
+        displayNamesFound: hotspots.length,
+        scriptNamesFound: nonEmptyScriptNames,
+        displayNamesOffset: layout.namesOffset,
+        scriptNamesOffset: layout.scriptNamesOffset
       }
     };
   }
@@ -302,12 +322,28 @@ export class RoomHotspotParser {
   }
 
   /**
-   * Enrich hotspots with interaction data by analyzing script content
+   * Enrich hotspots with interaction data.
+   *
+   * Primary source: the room's real EventHandlers lists (Main block, v361
+   * format) — the authoritative event->function bindings. Falls back to
+   * scanning the compiled script for function-name patterns if the
+   * EventHandlers section cannot be parsed (e.g. unexpected room version).
    */
   private enrichWithInteractions(hotspots: Hotspot[]): void {
     try {
-      // Convert buffer to string for pattern searching
-      // Use 'binary' encoding to preserve all bytes
+      const bindings = getHotspotInteractionMap(this.buffer);
+      for (const hotspot of hotspots) {
+        const bound = bindings.get(hotspot.id);
+        hotspot.interactions = bound ? Object.keys(bound) : [];
+      }
+      return;
+    } catch {
+      // Fall through to the legacy heuristic below.
+    }
+
+    try {
+      // Legacy heuristic: search the compiled script bytes for
+      // "<scriptName>_<Suffix>" patterns.
       const fileContent = this.buffer.toString('binary');
 
       for (const hotspot of hotspots) {

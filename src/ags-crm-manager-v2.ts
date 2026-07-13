@@ -8,6 +8,16 @@ import { RoomVersionDetector, RoomFileVersion } from './room-format/room-version
 import { RoomBlockParser, LegacyBlockParser, RoomBlock } from './room-format/block-parser.js';
 import { RoomHotspotParser, Hotspot, HotspotParsingResult } from './room-format/hotspot-parser.js';
 import { RoomFileWriter, RoomFileModifier, WriteOptions } from './room-format/room-writer.js';
+import {
+  setHotspotInteraction,
+  getHotspotInteractionMap,
+  hotspotEventToIndex,
+  HOTSPOT_EVENT_NAMES,
+  setRoomInteraction,
+  getRoomInteractionMap,
+  roomEventToIndex,
+  ROOM_EVENT_NAMES,
+} from './room-format/interaction-codec.js';
 
 // Legacy interfaces for compatibility
 export interface RoomData {
@@ -135,7 +145,7 @@ export class AGSCrmManagerV2 {
       }
 
       if (!this.silent && result.metadata) {
-        console.log(`Hotspot parsing: ${result.metadata.displayNamesFound} display names, ${result.metadata.scriptNamesFound} script names`);
+        console.error(`Hotspot parsing: ${result.metadata.displayNamesFound} display names, ${result.metadata.scriptNamesFound} script names`);
       }
 
       return { content: result.hotspots };
@@ -261,8 +271,13 @@ export class AGSCrmManagerV2 {
         };
       }
 
-      // Apply modifications
+      // Snapshot the "before" values before applying modifications, because
+      // applyHotspotModifications mutates the hotspot objects in place.
       const currentHotspots = hotspotsResult.content;
+      const beforeById = new Map(currentHotspots.map(h => [h.id, {
+        name: h.name, scriptName: h.scriptName, walkTo: h.walkTo,
+        enabled: h.enabled, description: h.description
+      }]));
       const modifiedHotspots = this.applyHotspotModifications(currentHotspots, modifications);
       
       // Write using new writer
@@ -283,7 +298,7 @@ export class AGSCrmManagerV2 {
       }
 
       const changes = modifications.map(mod => {
-        const hotspot = currentHotspots.find(h => h.id === mod.id);
+        const hotspot = beforeById.get(mod.id);
         const hotspotName = hotspot?.name || `Hotspot ${mod.id}`;
         const changeDetails = [];
         
@@ -342,7 +357,7 @@ export class AGSCrmManagerV2 {
       const currentHotspots = hotspotsResult.content;
       const hotspot = currentHotspots.find(h => h.id === hotspotId);
       const hotspotName = hotspot?.name || `Hotspot ${hotspotId}`;
-      
+
       if (!hotspot) {
         return {
           content: `Hotspot ${hotspotId} not found`,
@@ -351,21 +366,34 @@ export class AGSCrmManagerV2 {
         };
       }
 
-      // For now, this is metadata tracking until script compilation is implemented
-      const message = `Added interaction metadata for "${hotspotName}" (ID: ${hotspotId}):\n` +
-                     `  Event: ${event}\n` +
-                     `  Function: ${functionName}()\n` +
-                     `  Script name: ${hotspot.scriptName || 'unknown'}\n` +
-                     `  Current interactions: ${hotspot.interactions?.join(', ') || 'none'}\n` +
-                     `\n⚠️  Note: Full script compilation integration pending (Future Phase)\n` +
-                     `    Metadata tracked but AGS script compilation not yet implemented`;
-      
-      if (outputFile) {
-        return { content: `${message}\nOutput would be written to: ${outputFile}` };
+      // Real binary write: bind the function name at the event's index in the
+      // hotspot's EventHandlers list (Main block, v361 format).
+      const targetFile = outputFile || roomFile;
+      const buffer = await fsPromises.readFile(roomFile);
+      const before = getHotspotInteractionMap(buffer).get(hotspotId) || {};
+
+      let backupPath: string | undefined;
+      if (targetFile === roomFile) {
+        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+        backupPath = `${roomFile}.backup-${timestamp}`;
+        await fsPromises.copyFile(roomFile, backupPath);
       }
-      
+
+      const newBuffer = setHotspotInteraction(buffer, hotspotId, event, functionName);
+      await fsPromises.writeFile(targetFile, newBuffer);
+
+      // Read back for confirmation
+      const after = getHotspotInteractionMap(newBuffer).get(hotspotId) || {};
+
+      const message = `Bound ${event} -> ${functionName}() on "${hotspotName}" (ID: ${hotspotId}, ${hotspot.scriptName || 'unknown'}):\n` +
+                     `  Bindings before: ${JSON.stringify(before)}\n` +
+                     `  Bindings after:  ${JSON.stringify(after)}\n` +
+                     `  File: ${targetFile}${backupPath ? `\n  Backup: ${backupPath}` : ''}\n` +
+                     `\nℹ️  Remember: the function must exist in the room script (.asc) and the room must be\n` +
+                     `    recompiled in the AGS editor for the binding to run in-game.`;
+
       return { content: message };
-      
+
     } catch (error) {
       return {
         content: `Failed to add hotspot interaction: ${error instanceof Error ? error.message : String(error)}`,
@@ -416,7 +444,7 @@ export class AGSCrmManagerV2 {
         name: hotspot.name,
         scriptName: hotspot.scriptName,
         availableInteractions: hotspot.interactions || [],
-        supportedEvents: ['Look', 'Interact', 'UseInv', 'Talk', 'Walk', 'Use', 'PickUp'],
+        supportedEvents: [...HOTSPOT_EVENT_NAMES],
         walkTo: hotspot.walkTo
       };
 
@@ -533,18 +561,134 @@ export class AGSCrmManagerV2 {
 
       const hotspot = hotspotsResult.content.find(h => h.id === hotspotId);
       const hotspotName = hotspot?.name || `Hotspot ${hotspotId}`;
-      
-      const message = `Would remove ${event} interaction from "${hotspotName}" (ID: ${hotspotId})`;
-      
-      if (outputFile) {
-        return { content: `${message}\nOutput would be written to: ${outputFile}` };
+
+      // Real binary write: unbind = set empty function name at the event index.
+      const targetFile = outputFile || roomFile;
+      const buffer = await fsPromises.readFile(roomFile);
+      const before = getHotspotInteractionMap(buffer).get(hotspotId) || {};
+
+      let backupPath: string | undefined;
+      if (targetFile === roomFile) {
+        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+        backupPath = `${roomFile}.backup-${timestamp}`;
+        await fsPromises.copyFile(roomFile, backupPath);
       }
-      
+
+      const newBuffer = setHotspotInteraction(buffer, hotspotId, event, '');
+      await fsPromises.writeFile(targetFile, newBuffer);
+      const after = getHotspotInteractionMap(newBuffer).get(hotspotId) || {};
+
+      const message = `Removed ${event} binding from "${hotspotName}" (ID: ${hotspotId}):\n` +
+                     `  Bindings before: ${JSON.stringify(before)}\n` +
+                     `  Bindings after:  ${JSON.stringify(after)}\n` +
+                     `  File: ${targetFile}${backupPath ? `\n  Backup: ${backupPath}` : ''}\n` +
+                     `\nℹ️  Remember to also remove/keep the function in the room script (.asc) as desired\n` +
+                     `    and recompile in the AGS editor.`;
+
       return { content: message };
-      
+
     } catch (error) {
       return {
         content: `Failed to remove hotspot interaction: ${error instanceof Error ? error.message : String(error)}`,
+        isError: true,
+        message: error instanceof Error ? error.message : String(error)
+      };
+    }
+  }
+
+  /**
+   * List the room-level event bindings (room_Load, edges, fades, ...).
+   */
+  async listRoomInteractions(
+    roomFile: string
+  ): Promise<{ content: any; isError?: boolean; message?: string }> {
+    try {
+      const buffer = await fsPromises.readFile(roomFile);
+      const bindings = getRoomInteractionMap(buffer);
+      return {
+        content: {
+          bindings,
+          supportedEvents: [...ROOM_EVENT_NAMES],
+        }
+      };
+    } catch (error) {
+      return {
+        content: null,
+        isError: true,
+        message: error instanceof Error ? error.message : String(error)
+      };
+    }
+  }
+
+  /**
+   * Bind a room event (e.g. Load -> room_Load, AfterFadeIn -> room_AfterFadeIn).
+   */
+  async addRoomInteraction(
+    roomFile: string,
+    event: string,
+    functionName: string,
+    outputFile?: string
+  ): Promise<{ content: string; isError?: boolean; message?: string }> {
+    return this.setRoomInteractionInternal(roomFile, event, functionName, outputFile);
+  }
+
+  /**
+   * Remove a room event binding.
+   */
+  async removeRoomInteraction(
+    roomFile: string,
+    event: string,
+    outputFile?: string
+  ): Promise<{ content: string; isError?: boolean; message?: string }> {
+    return this.setRoomInteractionInternal(roomFile, event, '', outputFile);
+  }
+
+  private async setRoomInteractionInternal(
+    roomFile: string,
+    event: string,
+    functionName: string,
+    outputFile?: string
+  ): Promise<{ content: string; isError?: boolean; message?: string }> {
+    try {
+      if (roomEventToIndex(event) === undefined) {
+        const msg = `Invalid room event: ${event} (supported: ${ROOM_EVENT_NAMES.join(', ')})`;
+        return { content: msg, isError: true, message: msg };
+      }
+      if (functionName && !functionName.match(/^[a-zA-Z_][a-zA-Z0-9_]*$/)) {
+        const msg = `Invalid function name: ${functionName} (must be valid identifier)`;
+        return { content: msg, isError: true, message: msg };
+      }
+
+      const targetFile = outputFile || roomFile;
+      const buffer = await fsPromises.readFile(roomFile);
+      const before = getRoomInteractionMap(buffer);
+
+      let backupPath: string | undefined;
+      if (targetFile === roomFile) {
+        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+        backupPath = `${roomFile}.backup-${timestamp}`;
+        await fsPromises.copyFile(roomFile, backupPath);
+      }
+
+      const newBuffer = setRoomInteraction(buffer, event, functionName);
+      await fsPromises.writeFile(targetFile, newBuffer);
+      const after = getRoomInteractionMap(newBuffer);
+
+      const action = functionName
+        ? `Bound room event ${event} -> ${functionName}()`
+        : `Removed room event ${event} binding`;
+      const message = `${action}:\n` +
+                     `  Bindings before: ${JSON.stringify(before)}\n` +
+                     `  Bindings after:  ${JSON.stringify(after)}\n` +
+                     `  File: ${targetFile}${backupPath ? `\n  Backup: ${backupPath}` : ''}\n` +
+                     `\nℹ️  Remember: bound functions must exist in the room script (.asc) and the room must be\n` +
+                     `    recompiled in the AGS editor (Build -> Rebuild all room files) to take effect.`;
+
+      return { content: message };
+
+    } catch (error) {
+      return {
+        content: `Failed to set room interaction: ${error instanceof Error ? error.message : String(error)}`,
         isError: true,
         message: error instanceof Error ? error.message : String(error)
       };
@@ -637,7 +781,7 @@ export class AGSCrmManagerV2 {
     }
 
     if (!this.isValidEventType(event)) {
-      errors.push(`Invalid event type: ${event} (supported: Look, Interact, UseInv, Talk, Walk, Use, PickUp)`);
+      errors.push(`Invalid event type: ${event} (supported: ${HOTSPOT_EVENT_NAMES.join(', ')})`);
     }
 
     if (!functionName || functionName.length === 0) {
@@ -652,8 +796,8 @@ export class AGSCrmManagerV2 {
   }
 
   private isValidEventType(event: string): boolean {
-    const validEvents = ['Look', 'Interact', 'UseInv', 'Talk', 'Walk', 'Use', 'PickUp', 'Any'];
-    return validEvents.includes(event);
+    // Canonical hotspot events (with aliases) resolved by the interaction codec.
+    return hotspotEventToIndex(event) !== undefined;
   }
 
   private applyHotspotModifications(hotspots: Hotspot[], modifications: HotspotModification[]): Hotspot[] {

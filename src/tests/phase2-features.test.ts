@@ -144,21 +144,29 @@ describe('Phase 2: Enhanced Hotspot Operations Tests', () => {
   describe('Enhanced Interaction Management', () => {
     test('should add hotspot interaction with validation', async () => {
       const result = await manager.addHotspotInteraction(room2Path, 1, 'Use', 'staffDoor_Use');
-      
+
       assert.ok(!result.isError, `Should not error: ${result.message}`);
-      assert.ok(result.content.includes('Added interaction metadata'), 'Should indicate interaction metadata addition');
+      assert.ok(result.content.includes('Bound Use -> staffDoor_Use()'), 'Should indicate real binding write');
       // Note: hotspot name may have changed due to previous modifications in the test file
-      assert.ok(result.content.includes('Use'), 'Should include event type');
       assert.ok(result.content.includes('staffDoor_Use'), 'Should include function name');
-      assert.ok(result.content.includes('script compilation not yet implemented'), 'Should acknowledge limitation');
+      assert.ok(result.content.includes('recompiled'), 'Should remind about editor recompilation');
+
+      // Read back: the binding must actually be persisted in the file
+      // ('Use' is an alias of Interact).
+      const readBack = await manager.listHotspotInteractions(room2Path, 1);
+      assert.ok(!readBack.isError, 'Read-back should succeed');
+      assert.ok(
+        readBack.content.availableInteractions.includes('Interact'),
+        `Interact binding should be persisted, got: ${JSON.stringify(readBack.content.availableInteractions)}`
+      );
     });
 
     test('should validate event types', async () => {
       const result = await manager.addHotspotInteraction(room2Path, 1, 'InvalidEvent', 'test_function');
-      
+
       assert.ok(result.isError, 'Should error with invalid event');
       assert.ok(result.content.includes('Invalid event type'), 'Should specify event error');
-      assert.ok(result.content.includes('supported: Look, Interact'), 'Should list valid events');
+      assert.ok(result.content.includes('supported: StandOn, Look, Interact'), 'Should list valid events');
     });
 
     test('should validate function names', async () => {
@@ -170,10 +178,18 @@ describe('Phase 2: Enhanced Hotspot Operations Tests', () => {
 
     test('should remove hotspot interactions', async () => {
       const result = await manager.removeHotspotInteraction(room2Path, 1, 'Look');
-      
+
       assert.ok(!result.isError, `Should not error: ${result.message}`);
-      assert.ok(result.content.includes('Would remove Look interaction'), 'Should indicate removal');
+      assert.ok(result.content.includes('Removed Look binding'), 'Should indicate removal');
       // Note: hotspot name may have changed due to previous modifications in the test file
+
+      // Read back: Look must no longer be bound on hotspot 1
+      const readBack = await manager.listHotspotInteractions(room2Path, 1);
+      assert.ok(!readBack.isError, 'Read-back should succeed');
+      assert.ok(
+        !readBack.content.availableInteractions.includes('Look'),
+        `Look should be unbound, got: ${JSON.stringify(readBack.content.availableInteractions)}`
+      );
     });
 
     test('should list hotspot interactions', async () => {

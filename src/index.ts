@@ -163,7 +163,7 @@ class AGSMcpServer {
                 },
                 event: {
                   type: 'string',
-                  description: 'Event type (Look, Interact, UseInv, etc.)',
+                  description: 'Event type: StandOn, Look, Interact, UseInv, Talk, AnyClick, MouseOver, PickUp, UserMode8, UserMode9 (aliases: Use=Interact, Walk=StandOn)',
                 },
                 functionName: {
                   type: 'string',
@@ -301,7 +301,7 @@ class AGSMcpServer {
                 },
                 event: {
                   type: 'string',
-                  description: 'Event type to remove (Look, Interact, UseInv, etc.)',
+                  description: 'Event type to remove: StandOn, Look, Interact, UseInv, Talk, AnyClick, MouseOver, PickUp, UserMode8, UserMode9',
                 },
                 outputFile: {
                   type: 'string',
@@ -327,6 +327,68 @@ class AGSMcpServer {
                 },
               },
               required: ['roomFile', 'hotspotId'],
+            },
+          },
+          {
+            name: 'list_room_interactions',
+            description: 'List the room-level event bindings (room_Load, edge exits, fade events, ...)',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                roomFile: {
+                  type: 'string',
+                  description: 'Path to the .crm file',
+                },
+              },
+              required: ['roomFile'],
+            },
+          },
+          {
+            name: 'add_room_interaction',
+            description: 'Bind a room event to a script function (e.g. Load -> room_Load, AfterFadeIn -> room_AfterFadeIn)',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                roomFile: {
+                  type: 'string',
+                  description: 'Path to the .crm file',
+                },
+                event: {
+                  type: 'string',
+                  description: 'Room event: LeaveLeft, LeaveRight, LeaveBottom, LeaveTop, FirstLoad, Load, RepExec, AfterFadeIn, Leave, AfterFadeOut',
+                },
+                functionName: {
+                  type: 'string',
+                  description: 'Script function name (e.g., "room_Load")',
+                },
+                outputFile: {
+                  type: 'string',
+                  description: 'Output .crm file path (optional)',
+                },
+              },
+              required: ['roomFile', 'event', 'functionName'],
+            },
+          },
+          {
+            name: 'remove_room_interaction',
+            description: 'Remove a room event binding',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                roomFile: {
+                  type: 'string',
+                  description: 'Path to the .crm file',
+                },
+                event: {
+                  type: 'string',
+                  description: 'Room event to unbind: LeaveLeft, LeaveRight, LeaveBottom, LeaveTop, FirstLoad, Load, RepExec, AfterFadeIn, Leave, AfterFadeOut',
+                },
+                outputFile: {
+                  type: 'string',
+                  description: 'Output .crm file path (optional)',
+                },
+              },
+              required: ['roomFile', 'event'],
             },
           },
         ],
@@ -422,6 +484,29 @@ class AGSMcpServer {
             result = await this.crmManager.listHotspotInteractions(
               args.roomFile as string,
               args.hotspotId as number,
+            );
+            break;
+
+          case 'list_room_interactions':
+            result = await this.crmManager.listRoomInteractions(
+              args.roomFile as string,
+            );
+            break;
+
+          case 'add_room_interaction':
+            result = await this.crmManager.addRoomInteraction(
+              args.roomFile as string,
+              args.event as string,
+              args.functionName as string,
+              args.outputFile as string,
+            );
+            break;
+
+          case 'remove_room_interaction':
+            result = await this.crmManager.removeRoomInteraction(
+              args.roomFile as string,
+              args.event as string,
+              args.outputFile as string,
             );
             break;
 

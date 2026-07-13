@@ -118,8 +118,10 @@ describe('Hotspot Parser Component Tests', () => {
       assert.ok(typeof result.metadata.displayNamesOffset === 'number', 'Should include display names offset');
       assert.ok(typeof result.metadata.scriptNamesOffset === 'number', 'Should include script names offset');
       
-      // Check reasonable values
-      assert.equal(result.metadata.displayNamesOffset, 0x101, 'Display names should be at known offset');
+      // Check reasonable values.
+      // Canonical Name[] region starts at 0xFD (slot 0 = background/empty name);
+      // the first non-empty name ("Staff Door", slot 1) begins at 0x101.
+      assert.equal(result.metadata.displayNamesOffset, 0xFD, 'Display names should be at canonical Name[] region start');
       assert.ok(result.metadata.displayNamesFound >= 0 && result.metadata.displayNamesFound <= 50, 
                 'Display name count should be reasonable');
     });

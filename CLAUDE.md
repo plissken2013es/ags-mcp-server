@@ -73,14 +73,67 @@ Hotspots are interactive areas in the room. Each hotspot has:
 
 ### CRITICAL: Hotspot Data Location
 
-**⚠️ KEY INSIGHT: Hotspot names are stored in the ORIGINAL room file header, NOT in exported blocks!**
+> **✅ CORRECTED FORMAT (canonical, verified against AGS `Common/game/room_file.cpp`).**
+> The description below with a hardcoded `0x101` offset and a "zero-length terminator" is the
+> old reverse-engineered guess and is **wrong** — it caused a write bug (Name↔ScriptName pairing
+> drifted off-by-one and the Main block length went stale). The reader/writer now use the real
+> **count-based** layout via `src/room-format/hotspot-codec.ts`:
+>
+> Inside the Main block (block type 1): after `int32 BackgroundBPP`, `int16 WalkBehindCount` +
+> baselines, comes:
+> ```
+> int32  HotspotCount                       (typically 50 = MAX_ROOM_HOTSPOTS)
+> { int16 x, int16 y } WalkTo[HotspotCount] (all together)
+> String Name[HotspotCount]                 (all together)
+> String ScriptName[HotspotCount]           (all together)   // Name[i] pairs with ScriptName[i]
+> int32  polypoint(=0) ...
+> ```
+> `String` = `[int32 length][UTF-8 bytes]` (StrUtil::WriteString) — **no null terminator and no
+> separate terminator entry; the count is authoritative.** Empty hotspots have a zero-length
+> `Name` and a default `hHotspotN` `ScriptName`. When editing, re-serialise all `HotspotCount`
+> names+scriptnames and fix up the Main block int64 length; never write into the trailing padding.
 
-The hotspot data is located as follows:
+Legacy (INCORRECT) description kept for context:
 
 - **Hotspot Names**: Start at offset `0x101` in the **original .crm file** (not exported blocks)
 - **Format**: Sequential length-prefixed strings: `[4-byte length][string data][next length][next string]...`
 - **Terminator**: Zero-length string marks end of hotspot list
 - **Script Names**: Located around offset `0x200` in the original file
+
+### EventHandlers (interaction bindings) — canonical format
+
+Implemented in `src/room-format/interaction-codec.ts` (verified against AGS
+`room_file.cpp` ~L141-209 and `interactions.cpp` Read/Write_v361 ~L46-79, and
+against real bytes of `room2.crm`). After the hotspot area of the Main block:
+
+```
+int32  polypoint (=0)
+int16  edges: Top, Bottom, Left, Right
+int16  ObjectCount
+{ int16 Sprite, X, Y, Room, IsOn } x ObjectCount
+int32  LocalVarCount (=0)
+int32  RegionCount
+EventHandlers, in order: room, hotspots[HotspotCount], objects[ObjectCount], regions[RegionCount]
+```
+
+Each handler list = `int32 count` + `count` **null-terminated** function-name
+strings (v361 format, room data version < 3.6.2's v362). `""` = event unbound.
+The editor writes count=10 for hotspots. Hotspot event index mapping:
+`0=StandOn, 1=Look, 2=Interact, 3=UseInv, 4=Talk, 5=AnyClick, 6=MouseOver, 7=PickUp, 8=UserMode8, 9=UserMode9`
+(aliases: `Use`→Interact, `Walk`→StandOn). Editing a binding changes string
+lengths → all later offsets shift → the codec splices and fixes up the Main
+block int64 length. `add/remove_hotspot_interaction` now perform REAL binary
+writes via this codec (they were metadata-only stubs before), and
+`get_room_hotspots`/`list_hotspot_interactions` report the real bindings.
+Room-level events are also supported via `list/add/remove_room_interaction`
+(index mapping from `event.h` kRoomEvent_*: `0=LeaveLeft, 1=LeaveRight,
+2=LeaveBottom, 3=LeaveTop, 4=FirstLoad, 5=Load/BeforeFadeIn, 6=RepExec,
+7=AfterFadeIn, 8=Leave/BeforeFadeOut, 9=AfterFadeOut`). `get_room_hotspots`
+also lists unnamed hotspots that have bindings (e.g. keypad digit hotspots).
+Remember: a bound function must exist in the room `.asc` and the room must be
+recompiled in the AGS editor to take effect in-game — use **Build → Rebuild all
+room files** after editing a room `.asc` outside the editor (F7 alone skips
+rooms the editor doesn't consider modified).
 
 ### Parsing Example (CORRECT)
 

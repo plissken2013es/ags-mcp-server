@@ -7,6 +7,7 @@ import { promises as fsPromises } from 'fs';
 import { RoomFileVersion, ROOM_FILE_CONSTANTS } from './room-version.js';
 import { AGSBinaryReader } from './binary-reader.js';
 import { Hotspot } from './hotspot-parser.js';
+import { applyHotspotUpdates, HotspotUpdate } from './hotspot-codec.js';
 
 export interface WriteResult {
   success: boolean;
@@ -52,7 +53,7 @@ export class RoomFileWriter {
       if (options.createBackup && this.sourceFile === targetFile) {
         backupPath = await this.createBackup();
         if (!this.silent) {
-          console.log(`Created backup: ${backupPath}`);
+          console.error(`Created backup: ${backupPath}`);
         }
       }
 
@@ -287,7 +288,13 @@ export class RoomFileWriter {
  */
 export class RoomFileModifier {
   /**
-   * Modify hotspots in a room file
+   * Modify hotspots in a room file using the canonical count-based codec.
+   *
+   * Parses the full 50-slot Main-block hotspot structure, applies the given
+   * hotspots' name/scriptName/walkTo by canonical id/index, re-serialises the
+   * Name[]/ScriptName[] region and splices it back (fixing up the Main block
+   * length). Everything outside the hotspot region is preserved byte-for-byte,
+   * so the WalkTo/Name/ScriptName pairing can never drift.
    */
   static async modifyHotspots(
     sourceFile: string,
@@ -296,24 +303,36 @@ export class RoomFileModifier {
     options: WriteOptions = {}
   ): Promise<WriteResult> {
     try {
-      // Read source file
+      const target = targetFile || sourceFile;
       const buffer = await fsPromises.readFile(sourceFile);
-      
-      // Create writer
-      const writer = new RoomFileWriter(sourceFile, buffer, 0 as RoomFileVersion); // Version will be detected
-      
-      // Write modifications
-      const result = await writer.writeHotspotData(
-        hotspots,
-        targetFile || sourceFile,
-        {
-          createBackup: true,
-          validateAfterWrite: true,
-          ...options
-        }
-      );
 
-      return result;
+      // Back up the original when writing in place (default on).
+      let backupPath: string | undefined;
+      if (options.createBackup !== false && sourceFile === target) {
+        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+        backupPath = `${sourceFile}.backup-${timestamp}`;
+        await fsPromises.copyFile(sourceFile, backupPath);
+      }
+
+      // Convert the modified hotspot list into canonical updates keyed by id/index.
+      const updates: HotspotUpdate[] = hotspots
+        .filter(h => typeof h.id === 'number' && h.id >= 0)
+        .map(h => ({
+          id: h.id,
+          name: h.name,
+          scriptName: h.scriptName,
+          walkTo: h.walkTo,
+        }));
+
+      const newBuffer = applyHotspotUpdates(buffer, updates);
+      await fsPromises.writeFile(target, newBuffer);
+
+      return {
+        success: true,
+        message: `Successfully wrote ${updates.length} hotspot(s) to ${target}`,
+        backupPath,
+        bytesWritten: newBuffer.length,
+      };
 
     } catch (error) {
       return {
